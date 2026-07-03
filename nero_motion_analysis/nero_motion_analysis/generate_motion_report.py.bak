@@ -1,0 +1,391 @@
+import glob
+import json
+import os
+import shutil
+import math
+from datetime import datetime
+
+import pandas as pd
+import matplotlib.pyplot as plt
+
+
+def get_latest_csv():
+    """
+    从 data 文件夹中查找最新的 CSV 数据文件。
+    这样以后无论是 simulation、real_robot 还是 mocap 数据，
+    只要保存成 CSV，都可以被自动分析。
+    """
+    data_dir = os.path.expanduser('~/ros2_ws/src/nero_motion_analysis/data')
+    files = glob.glob(os.path.join(data_dir, '*.csv'))
+
+    if not files:
+        raise FileNotFoundError('No CSV file found in data folder.')
+
+    # 排除可能误放进 data 的分析汇总文件
+    files = [
+        f for f in files
+        if 'summary' not in os.path.basename(f)
+        and 'analysis' not in os.path.basename(f)
+    ]
+
+    if not files:
+        raise FileNotFoundError('No valid motion CSV file found in data folder.')
+
+    return max(files, key=os.path.getmtime)
+
+
+def make_report_dir(csv_path):
+    results_root = os.path.expanduser('~/ros2_ws/src/nero_motion_analysis/results')
+    os.makedirs(results_root, exist_ok=True)
+
+    csv_name = os.path.basename(csv_path)
+    csv_base = os.path.splitext(csv_name)[0]
+
+    analysis_time = datetime.now().strftime('%Y%m%d_%H%M%S')
+    report_name = f'report_{csv_base}_analysis_{analysis_time}'
+    report_dir = os.path.join(results_root, report_name)
+
+    os.makedirs(report_dir, exist_ok=True)
+
+    # 保存本次使用的原始数据，方便以后追溯
+    shutil.copy2(csv_path, os.path.join(report_dir, 'source_data.csv'))
+
+    # 如果存在同名 metadata 文件，也复制进去
+    metadata_path = csv_path.replace('.csv', '_metadata.json')
+    if os.path.exists(metadata_path):
+        shutil.copy2(metadata_path, os.path.join(report_dir, 'source_metadata.json'))
+
+    # 生成报告信息
+    report_info = {
+        'source_csv': csv_path,
+        'report_dir': report_dir,
+        'analysis_time': analysis_time,
+        'software_module': 'nero_motion_analysis',
+        'description': 'Motion performance analysis report generated from recorded motion CSV.'
+    }
+
+    with open(os.path.join(report_dir, 'report_info.json'), 'w') as f:
+        json.dump(report_info, f, indent=4)
+
+    return report_dir
+
+
+def save_trajectory_plot(df, report_dir):
+    fig = plt.figure()
+    ax = fig.add_subplot(111, projection='3d')
+
+    ax.plot(df['x'], df['y'], df['z'], label='trajectory')
+    ax.scatter(df['x'].iloc[0], df['y'].iloc[0], df['z'].iloc[0], label='start')
+    ax.scatter(df['x'].iloc[-1], df['y'].iloc[-1], df['z'].iloc[-1], label='end')
+
+    ax.set_xlabel('X / m')
+    ax.set_ylabel('Y / m')
+    ax.set_zlabel('Z / m')
+    ax.set_title('NERO End-Effector Trajectory')
+    ax.legend()
+
+    save_path = os.path.join(report_dir, 'trajectory_3d.png')
+    plt.savefig(save_path, dpi=300)
+    plt.close()
+
+    print(f'Saved: {save_path}')
+
+
+def save_speed_plot_and_result(df, report_dir):
+    time = df['time_sec'] - df['time_sec'].iloc[0]
+
+    dt = df['time_sec'].diff()
+    dx = df['x'].diff()
+    dy = df['y'].diff()
+    dz = df['z'].diff()
+
+    ds = (dx ** 2 + dy ** 2 + dz ** 2) ** 0.5
+    speed = ds / dt
+
+    valid = speed.notna() & (dt > 0)
+    speed_valid = speed[valid]
+    time_valid = time[valid]
+
+    max_speed = speed_valid.max()
+    mean_speed = speed_valid.mean()
+    std_speed = speed_valid.std()
+
+    if mean_speed != 0:
+        speed_fluctuation = std_speed / mean_speed
+    else:
+        speed_fluctuation = 0
+
+    plt.figure()
+    plt.plot(time_valid, speed_valid, label='linear speed')
+    plt.axhline(mean_speed, linestyle='--', label='mean speed')
+    plt.xlabel('Time / s')
+    plt.ylabel('End-effector linear speed / m/s')
+    plt.title('NERO End-Effector Linear Speed')
+    plt.grid(True)
+    plt.legend()
+
+    save_path = os.path.join(report_dir, 'linear_speed.png')
+    plt.savefig(save_path, dpi=300)
+    plt.close()
+
+    print(f'Saved: {save_path}')
+
+    return {
+        'duration_s': time.iloc[-1] - time.iloc[0],
+        'point_count': len(df),
+        'max_speed_m_s': max_speed,
+        'mean_speed_m_s': mean_speed,
+        'std_speed_m_s': std_speed,
+        'speed_fluctuation_coefficient': speed_fluctuation
+    }
+
+def quaternion_angle_difference(q1, q2):
+    """
+    计算两个单位四元数之间的最小旋转角，单位 rad。
+    q1, q2 格式: [qx, qy, qz, qw]
+    """
+    dot = (
+        q1[0] * q2[0]
+        + q1[1] * q2[1]
+        + q1[2] * q2[2]
+        + q1[3] * q2[3]
+    )
+
+    # 四元数 q 和 -q 表示同一个姿态，所以取绝对值
+    dot = abs(dot)
+
+    # 避免浮点误差导致 acos 报错
+    dot = max(min(dot, 1.0), -1.0)
+
+    angle = 2.0 * math.acos(dot)
+    return angle
+
+
+def save_angular_speed_plot_and_result(df, report_dir):
+    """
+    根据末端四元数变化计算末端角速度。
+    """
+    time = df['time_sec'] - df['time_sec'].iloc[0]
+    dt = df['time_sec'].diff()
+
+    angular_speeds = [None]
+
+    for i in range(1, len(df)):
+        if dt.iloc[i] <= 0:
+            angular_speeds.append(None)
+            continue
+
+        q_prev = [
+            df['qx'].iloc[i - 1],
+            df['qy'].iloc[i - 1],
+            df['qz'].iloc[i - 1],
+            df['qw'].iloc[i - 1]
+        ]
+
+        q_curr = [
+            df['qx'].iloc[i],
+            df['qy'].iloc[i],
+            df['qz'].iloc[i],
+            df['qw'].iloc[i]
+        ]
+
+        angle = quaternion_angle_difference(q_prev, q_curr)
+        angular_speed = angle / dt.iloc[i]
+        angular_speeds.append(angular_speed)
+
+    angular_speed_series = pd.Series(angular_speeds)
+
+    valid = angular_speed_series.notna() & (dt > 0)
+    angular_speed_valid = angular_speed_series[valid]
+    time_valid = time[valid]
+
+    max_angular_speed = angular_speed_valid.max()
+    mean_angular_speed = angular_speed_valid.mean()
+    std_angular_speed = angular_speed_valid.std()
+
+    if mean_angular_speed != 0:
+        angular_speed_fluctuation = std_angular_speed / mean_angular_speed
+    else:
+        angular_speed_fluctuation = 0
+
+    plt.figure()
+    plt.plot(time_valid, angular_speed_valid, label='angular speed')
+    plt.axhline(mean_angular_speed, linestyle='--', label='mean angular speed')
+    plt.xlabel('Time / s')
+    plt.ylabel('End-effector angular speed / rad/s')
+    plt.title('NERO End-Effector Angular Speed')
+    plt.grid(True)
+    plt.legend()
+
+    save_path = os.path.join(report_dir, 'angular_speed.png')
+    plt.savefig(save_path, dpi=300)
+    plt.close()
+
+    print(f'Saved: {save_path}')
+
+    return {
+        'max_angular_speed_rad_s': max_angular_speed,
+        'mean_angular_speed_rad_s': mean_angular_speed,
+        'std_angular_speed_rad_s': std_angular_speed,
+        'angular_speed_fluctuation_coefficient': angular_speed_fluctuation
+    }
+    
+    
+def save_workspace_plot(df, report_dir):
+    fig = plt.figure()
+    ax = fig.add_subplot(111, projection='3d')
+
+    ax.scatter(df['x'], df['y'], df['z'], s=5)
+
+    ax.set_xlabel('X / m')
+    ax.set_ylabel('Y / m')
+    ax.set_zlabel('Z / m')
+    ax.set_title('NERO End-Effector Workspace Point Cloud')
+
+    save_path = os.path.join(report_dir, 'workspace_3d.png')
+    plt.savefig(save_path, dpi=300)
+    plt.close()
+
+    print(f'Saved: {save_path}')
+
+
+def save_workspace_projection(df, report_dir):
+    # XY
+    plt.figure()
+    plt.scatter(df['x'], df['y'], s=8)
+    plt.xlabel('X / m')
+    plt.ylabel('Y / m')
+    plt.title('Workspace Projection: XY Plane')
+    plt.grid(True)
+    plt.axis('equal')
+    save_path = os.path.join(report_dir, 'workspace_xy.png')
+    plt.savefig(save_path, dpi=300)
+    plt.close()
+    print(f'Saved: {save_path}')
+
+    # XZ
+    plt.figure()
+    plt.scatter(df['x'], df['z'], s=8)
+    plt.xlabel('X / m')
+    plt.ylabel('Z / m')
+    plt.title('Workspace Projection: XZ Plane')
+    plt.grid(True)
+    plt.axis('equal')
+    save_path = os.path.join(report_dir, 'workspace_xz.png')
+    plt.savefig(save_path, dpi=300)
+    plt.close()
+    print(f'Saved: {save_path}')
+
+    # YZ
+    plt.figure()
+    plt.scatter(df['y'], df['z'], s=8)
+    plt.xlabel('Y / m')
+    plt.ylabel('Z / m')
+    plt.title('Workspace Projection: YZ Plane')
+    plt.grid(True)
+    plt.axis('equal')
+    save_path = os.path.join(report_dir, 'workspace_yz.png')
+    plt.savefig(save_path, dpi=300)
+    plt.close()
+    print(f'Saved: {save_path}')
+
+
+def analyze_workspace(df):
+    x_min, x_max = df['x'].min(), df['x'].max()
+    y_min, y_max = df['y'].min(), df['y'].max()
+    z_min, z_max = df['z'].min(), df['z'].max()
+
+    radius = (df['x'] ** 2 + df['y'] ** 2 + df['z'] ** 2) ** 0.5
+
+    return {
+        'x_min_m': x_min,
+        'x_max_m': x_max,
+        'x_span_m': x_max - x_min,
+        'y_min_m': y_min,
+        'y_max_m': y_max,
+        'y_span_m': y_max - y_min,
+        'z_min_m': z_min,
+        'z_max_m': z_max,
+        'z_span_m': z_max - z_min,
+        'max_distance_from_base_m': radius.max(),
+        'mean_distance_from_base_m': radius.mean()
+    }
+
+
+def save_text_summary(result, report_dir):
+    summary_path = os.path.join(report_dir, 'motion_analysis_summary.txt')
+
+    with open(summary_path, 'w') as f:
+        f.write('NERO Motion Analysis Summary\n')
+        f.write('============================\n\n')
+
+        f.write(f"Duration: {result['duration_s']:.4f} s\n")
+        f.write(f"Point count: {result['point_count']}\n\n")
+
+        f.write('Speed Analysis\n')
+        f.write('--------------\n')
+        f.write(f"Max speed: {result['max_speed_m_s']:.6f} m/s\n")
+        f.write(f"Mean speed: {result['mean_speed_m_s']:.6f} m/s\n")
+        f.write(f"Speed std: {result['std_speed_m_s']:.6f} m/s\n")
+        f.write(f"Speed fluctuation coefficient: {result['speed_fluctuation_coefficient']:.6f}\n\n")
+
+        f.write('Angular Speed Analysis\n')
+        f.write('----------------------\n')
+        f.write(f"Max angular speed: {result['max_angular_speed_rad_s']:.6f} rad/s\n")
+        f.write(f"Mean angular speed: {result['mean_angular_speed_rad_s']:.6f} rad/s\n")
+        f.write(f"Angular speed std: {result['std_angular_speed_rad_s']:.6f} rad/s\n")
+        f.write(f"Angular speed fluctuation coefficient: {result['angular_speed_fluctuation_coefficient']:.6f}\n\n")
+        
+        f.write('Workspace Analysis\n')
+        f.write('------------------\n')
+        f.write(f"X range: {result['x_min_m']:.6f} ~ {result['x_max_m']:.6f} m, span = {result['x_span_m']:.6f} m\n")
+        f.write(f"Y range: {result['y_min_m']:.6f} ~ {result['y_max_m']:.6f} m, span = {result['y_span_m']:.6f} m\n")
+        f.write(f"Z range: {result['z_min_m']:.6f} ~ {result['z_max_m']:.6f} m, span = {result['z_span_m']:.6f} m\n")
+        f.write(f"Max distance from base: {result['max_distance_from_base_m']:.6f} m\n")
+        f.write(f"Mean distance from base: {result['mean_distance_from_base_m']:.6f} m\n")
+
+    print(f'Saved: {summary_path}')
+
+
+def main():
+    csv_path = get_latest_csv()
+    report_dir = make_report_dir(csv_path)
+
+    print(f'Using latest CSV: {csv_path}')
+    print(f'Report folder: {report_dir}')
+
+        
+    df = pd.read_csv(csv_path)
+    
+    if 'time_sec' not in df.columns and 'time' in df.columns:
+        df['time_sec'] = df['time']
+        
+    df = df.dropna(subset=['time_sec', 'x', 'y', 'z'])
+
+    save_trajectory_plot(df, report_dir)
+    save_workspace_plot(df, report_dir)
+    save_workspace_projection(df, report_dir)
+
+    speed_result = save_speed_plot_and_result(df, report_dir)
+    angular_speed_result = save_angular_speed_plot_and_result(df, report_dir)
+    workspace_result = analyze_workspace(df)
+
+    result = {}
+    result.update(speed_result)
+    result.update(angular_speed_result)
+    result.update(workspace_result)
+
+    result_path = os.path.join(report_dir, 'motion_analysis_summary.csv')
+    pd.DataFrame([result]).to_csv(result_path, index=False)
+
+    save_text_summary(result, report_dir)
+
+    print('===== Motion Analysis Summary =====')
+    for key, value in result.items():
+        print(f'{key}: {value}')
+
+    print(f'Summary saved: {result_path}')
+
+
+if __name__ == '__main__':
+    main()

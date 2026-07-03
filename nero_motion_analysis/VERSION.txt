@@ -1,0 +1,25 @@
+NERO Motion Performance Evaluation System
+Version: V0.8.1
+Stage: SDK single-joint safe control test
+
+Current status:
+- Real CAN feedback can be received.
+- RViz can synchronize with the real robot.
+- Upper computer panel can display joint states.
+- Upper computer panel can record real robot motion.
+- Chinese motion analysis report can be generated.
+- pyAgxArm SDK read test succeeded.
+- SDK small-step J1 control test succeeded.
+- The system can complete the chain:
+  SDK command -> real robot motion -> CAN feedback -> upper computer display -> recording -> report.
+
+Important safety rules:
+- Do not execute can0 down/up while the robot is moving or in unsafe posture.
+- /joint_states should have only one publisher.
+- Real recording should use real_robot_record_only.launch.py.
+- SDK control step should be small, normally 0.5 deg or 1 deg, maximum 2 deg.
+- Do not use reset, disable, homing, or large trajectory commands at this stage.
+
+Next stage:
+- Integrate SDK small-step control into the upper computer panel.
+- Start with J1 +1 deg and J1 -1 deg buttons only.S
